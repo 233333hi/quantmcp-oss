@@ -1,11 +1,13 @@
-"""Strictly read-only JSON-RPC 2.0 stdio MCP server for QuantMCP OSS v1.1.0 (MIT Core).
+"""Strictly read-only JSON-RPC 2.0 stdio MCP server for QuantMCP OSS v1.2.0 (MIT Core).
 
-Exposes 5 pure-stdlib quantitative research tools with zero live trade execution:
+Exposes 7 pure-stdlib quantitative research tools with zero live trade execution:
   1. `calc_black_scholes_greeks_iv`
   2. `calc_funding_carry_breakeven`
   3. `verify_causal_signal_shift` (dual prefix-truncation + +/-50% future-shock canary)
   4. `compute_deflated_sharpe` (Bailey & Lopez de Prado DSR / PSR(0) / Mertens sigma_SR / MinTRL)
   5. `compute_sqrt_market_impact` (Almgren-Chriss square-root market impact & AUM break-even)
+  6. `compute_kelly_leverage_curve` (exact compound log-growth g(L), Half/Quarter Kelly & single-bar ruin ceiling)
+  7. `compute_cash_carry_basis` (multi-tenor futures cash-and-carry annualized basis, Maker/Taker fee drag & break-even bps)
 """
 
 from __future__ import annotations
@@ -20,12 +22,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from .math_core import (
     calc_black_scholes_greeks_iv,
     calc_funding_carry_breakeven,
+    compute_cash_carry_basis,
     compute_deflated_sharpe,
+    compute_kelly_leverage_curve,
     compute_sqrt_market_impact,
 )
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "quantmcp-oss", "version": "1.1.0"}
+SERVER_INFO = {"name": "quantmcp-oss", "version": "1.2.0"}
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -115,6 +119,37 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "compute_kelly_leverage_curve",
+        "description": "Exact compound log-growth g(L)=mean(ln(1+L*r_t)) across leverage grid, Gaussian Kelly f*=mu/sigma^2, exact concave L*, Half/Quarter Kelly, and single-bar ruin ceiling L_ruin=-1/min(r_t).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["returns"],
+            "properties": {
+                "returns": {"type": "array", "items": {"type": "number"}},
+                "leverage_grid": {"type": "array", "items": {"type": "number"}, "default": [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0]},
+                "periods_per_year": {"type": "number", "default": 252.0},
+            },
+        },
+    },
+    {
+        "name": "compute_cash_carry_basis",
+        "description": "Multi-tenor futures cash-and-carry annualized basis ((F-S)/S)*(365/DTE)*100, Maker/Taker round-trip fee drag vs risk-free hurdle, break-even fee bps, and contango/backwardation regime.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["spot_price"],
+            "properties": {
+                "spot_price": {"type": "number", "default": 50000.0},
+                "futures_price": {"type": "number"},
+                "dte_days": {"type": "number"},
+                "contracts": {"type": "array", "items": {"type": "object"}},
+                "maker_fee_bps": {"type": "number", "default": 2.0},
+                "taker_fee_bps": {"type": "number", "default": 5.0},
+                "slippage_bps": {"type": "number", "default": 2.0},
+                "rf_rate_pct": {"type": "number", "default": 4.101},
+            },
+        },
+    },
 ]
 
 
@@ -159,12 +194,12 @@ def verify_causal_signal_shift(n_bars: int = 240, fast_span: int = 12, slow_span
         "slow_span": ss,
         "zero_lookahead_passed": max_diff == 0.0,
         "max_abs_signal_diff": max_diff,
-        "upgrade_note": "Upgrade to QuantMCP Pro v1.1.0 for 14 tools including Lo-MacKinlay VR(q), Tail Co-Exceedance, 18 AlphaPulse strategies & 5 live market scanners.",
+        "upgrade_note": "Upgrade to QuantMCP Pro v1.2.0 for 18 tools including HRP Cluster Weights, PCA Absorption Ratio, Lo-MacKinlay VR(q), Tail Co-Exceedance, 18 AlphaPulse strategies & 5 live market scanners.",
     }
 
 
 class QuantMCPOSSServer:
-    """Strictly read-only MIT Core JSON-RPC 2.0 MCP server (5 pure-stdlib quant tools)."""
+    """Strictly read-only MIT Core JSON-RPC 2.0 MCP server (7 pure-stdlib quant tools)."""
 
     def __init__(self) -> None:
         self._cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -234,6 +269,27 @@ class QuantMCPOSSServer:
                 daily_turnover_x=float(args.get("daily_turnover_x", 0.5)),
                 max_participation_pct=float(args.get("max_participation_pct", 10.0)),
             )
+        elif name == "compute_kelly_leverage_curve":
+            if "returns" not in args:
+                raise ValueError("Missing required parameter: returns")
+            res = compute_kelly_leverage_curve(
+                returns=args["returns"],
+                leverage_grid=args.get("leverage_grid"),
+                periods_per_year=float(args.get("periods_per_year", 252.0)),
+            )
+        elif name == "compute_cash_carry_basis":
+            if "spot_price" not in args:
+                raise ValueError("Missing required parameter: spot_price")
+            res = compute_cash_carry_basis(
+                spot_price=float(args["spot_price"]),
+                futures_price=float(args["futures_price"]) if args.get("futures_price") is not None else None,
+                dte_days=float(args["dte_days"]) if args.get("dte_days") is not None else None,
+                contracts=args.get("contracts"),
+                maker_fee_bps=float(args.get("maker_fee_bps", 2.0)),
+                taker_fee_bps=float(args.get("taker_fee_bps", 5.0)),
+                slippage_bps=float(args.get("slippage_bps", 2.0)),
+                rf_rate_pct=float(args.get("rf_rate_pct", 4.101)),
+            )
         else:
             raise KeyError(f"Unknown tool: {name}")
 
@@ -258,7 +314,7 @@ class QuantMCPOSSServer:
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": SERVER_INFO,
-                    "instructions": "QuantMCP OSS v1.1.0 (MIT): strictly read-only quantitative research server (5 tools). Zero live execution.",
+                    "instructions": "QuantMCP OSS v1.2.0 (MIT): strictly read-only quantitative research server (7 tools). Zero live execution.",
                 },
             }
         if method == "ping":
@@ -320,6 +376,8 @@ def run_warm_benchmark() -> Dict[str, Any]:
         ("verify_causal_signal_shift", {"n_bars": 240}),
         ("compute_deflated_sharpe", {"observed_sharpe": 1.85, "n_obs": 504, "skewness": -0.35, "kurtosis": 4.8, "n_trials": 20}),
         ("compute_sqrt_market_impact", {"order_notional_usd": 250000.0, "adv_usd": 25000000.0, "daily_vol_pct": 3.5}),
+        ("compute_kelly_leverage_curve", {"returns": [0.014, -0.008, 0.011, 0.006, -0.012, 0.018, 0.009, -0.005, 0.013, -0.007, 0.010, -0.006], "leverage_grid": [0.0, 0.5, 1.0, 2.0, 3.0], "periods_per_year": 252.0}),
+        ("compute_cash_carry_basis", {"spot_price": 50000.0, "contracts": [{"name": "Quarterly-73d", "futures_price": 51000.0, "dte_days": 73.0}, {"name": "Semi-180d", "futures_price": 52400.0, "dte_days": 180.0}]}),
     ]
     rows = []
     for name, args in samples:

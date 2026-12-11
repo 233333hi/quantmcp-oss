@@ -1,4 +1,4 @@
-"""Command-line interface for QuantMCP OSS v1.1.0 (MIT Core)."""
+"""Command-line interface for QuantMCP OSS v1.2.0 (MIT Core)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ def run_stdio_self_test() -> dict:
         {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "verify_causal_signal_shift", "arguments": {"n_bars": 240}}},
         {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "compute_deflated_sharpe", "arguments": {"observed_sharpe": 1.85, "n_obs": 504, "skewness": -0.35, "kurtosis": 4.8, "n_trials": 20}}},
         {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "compute_sqrt_market_impact", "arguments": {"order_notional_usd": 250000.0, "adv_usd": 25000000.0, "daily_vol_pct": 3.5}}},
+        {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "compute_kelly_leverage_curve", "arguments": {"returns": [0.014, -0.008, 0.011, 0.006, -0.012, 0.018, 0.009, -0.005, 0.013, -0.007, 0.010, -0.006], "leverage_grid": [0.0, 0.5, 1.0, 2.0, 3.0], "periods_per_year": 252.0}}},
+        {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "compute_cash_carry_basis", "arguments": {"spot_price": 50000.0, "futures_price": 51000.0, "dte_days": 73.0}}},
     ]
     stdin_text = "\n".join(json.dumps(p, separators=(",", ":")) for p in payloads) + "\n"
     cp = subprocess.run(
@@ -38,10 +40,11 @@ def run_stdio_self_test() -> dict:
     resps = [json.loads(ln) for ln in lines]
     by_id = {r.get("id"): r for r in resps if "id" in r}
     tools_listed = len(by_id.get(3, {}).get("result", {}).get("tools", []))
-    tools_ok = sum(1 for i in (10, 11, 12, 13, 14) if by_id.get(i, {}).get("result", {}).get("structuredContent", {}).get("ok") is True)
-    ok = cp.returncode == 0 and (cp.stderr or "").strip() == "" and tools_listed == 5 and tools_ok == 5
+    tools_ok = sum(1 for i in range(10, 17) if by_id.get(i, {}).get("result", {}).get("structuredContent", {}).get("ok") is True)
+    ok = cp.returncode == 0 and (cp.stderr or "").strip() == "" and tools_listed == 7 and tools_ok == 7
     return {
         "ok": ok,
+        "version": "1.2.0",
         "returncode": cp.returncode,
         "stderr_empty": (cp.stderr or "").strip() == "",
         "tools_listed": tools_listed,

@@ -952,3 +952,711 @@ def compute_tail_coexceedance(
             )
         ),
     }
+
+
+def _cov_and_corr_from_returns(
+    returns_matrix: Dict[str, Sequence[float]],
+) -> Tuple[List[str], List[List[float]], List[List[float]], int]:
+    """Compute sample covariance & correlation matrices in pure stdlib from {asset: returns}."""
+    if not isinstance(returns_matrix, dict) or len(returns_matrix) < 2:
+        raise ValueError("returns_matrix must be a dict with at least 2 assets")
+    assets = list(returns_matrix.keys())
+    if len(assets) > 64:
+        raise ValueError("At most 64 assets supported per call")
+    series: List[List[float]] = []
+    n_obs: Optional[int] = None
+    for name in assets:
+        vals = _check_finite_series(returns_matrix[name], f"returns[{name}]", min_len=4)
+        if n_obs is None:
+            n_obs = len(vals)
+        elif len(vals) != n_obs:
+            raise ValueError(f"All asset return series must have equal length (got {len(vals)} vs {n_obs})")
+        series.append(vals)
+
+    assert n_obs is not None
+    m = len(assets)
+    means = [sum(s) / n_obs for s in series]
+    centered = [[v - means[i] for v in series[i]] for i in range(m)]
+    cov = [[0.0] * m for _ in range(m)]
+    for i in range(m):
+        for j in range(i, m):
+            dot = sum(centered[i][t] * centered[j][t] for t in range(n_obs)) / (n_obs - 1.0)
+            cov[i][j] = dot
+            cov[j][i] = dot
+
+    corr = [[0.0] * m for _ in range(m)]
+    for i in range(m):
+        corr[i][i] = 1.0
+        for j in range(i + 1, m):
+            den = math.sqrt(max(0.0, cov[i][i]) * max(0.0, cov[j][j]))
+            r = (cov[i][j] / den) if den > 1e-18 else 0.0
+            r = max(-1.0, min(1.0, r))
+            corr[i][j] = r
+            corr[j][i] = r
+    return assets, cov, corr, n_obs
+
+
+def _validate_square_matrix(mat: Sequence[Sequence[float]], name: str) -> List[List[float]]:
+    if not isinstance(mat, (list, tuple)) or len(mat) < 2:
+        raise ValueError(f"{name} must be a square matrix of size >= 2")
+    n = len(mat)
+    if n > 64:
+        raise ValueError(f"{name} size must be <= 64")
+    out: List[List[float]] = []
+    for row in mat:
+        if not isinstance(row, (list, tuple)) or len(row) != n:
+            raise ValueError(f"{name} must be square ({n}x{n})")
+        clean_row: List[float] = []
+        for x in row:
+            v = float(x)
+            if not math.isfinite(v):
+                raise ValueError(f"{name} contains non-finite value")
+            clean_row.append(v)
+        out.append(clean_row)
+    # Symmetrize cleanly
+    for i in range(n):
+        for j in range(i + 1, n):
+            avg = 0.5 * (out[i][j] + out[j][i])
+            out[i][j] = avg
+            out[j][i] = avg
+    return out
+
+
+def compute_hrp_weights(
+    *,
+    returns_matrix: Optional[Dict[str, Sequence[float]]] = None,
+    covariance_matrix: Optional[Sequence[Sequence[float]]] = None,
+    assets: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib Lopez de Prado (2016) Hierarchical Risk Parity (HRP) Portfolio Weights.
+
+    3-stage deterministic algorithm with zero SciPy/NumPy requirement:
+      1. Correlation distance d_ij = sqrt(0.5*(1 - rho_ij)) -> Euclidean distance-of-distances
+         -> exact agglomerative single-linkage clustering.
+      2. Quasi-diagonal leaf seriation from the linkage dendrogram.
+      3. Recursive inverse-variance cluster bisection along exact dendrogram splits.
+
+    Guarantees exact simplex sum == 1.0 (<1e-12 error), all weights >= 0, and balanced
+    cluster allocation (~50/50 on two equal-volatility independent blocks).
+    """
+    n_obs: Optional[int] = None
+    if returns_matrix is not None:
+        names, cov, corr, n_obs = _cov_and_corr_from_returns(returns_matrix)
+        input_mode = "returns_matrix"
+    elif covariance_matrix is not None:
+        cov = _validate_square_matrix(covariance_matrix, "covariance_matrix")
+        n = len(cov)
+        if assets is not None:
+            names = [str(a) for a in assets]
+            if len(names) != n:
+                raise ValueError(f"assets length ({len(names)}) must match covariance_matrix size ({n})")
+        else:
+            names = [f"A{i}" for i in range(n)]
+        corr = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            if cov[i][i] < 0.0:
+                raise ValueError(f"Negative diagonal variance at index {i}")
+            corr[i][i] = 1.0
+            for j in range(i + 1, n):
+                den = math.sqrt(max(0.0, cov[i][i]) * max(0.0, cov[j][j]))
+                r = (cov[i][j] / den) if den > 1e-18 else 0.0
+                r = max(-1.0, min(1.0, r))
+                corr[i][j] = r
+                corr[j][i] = r
+        input_mode = "covariance_matrix"
+    else:
+        raise ValueError("Provide either 'returns_matrix' ({asset: [r_t]}) or 'covariance_matrix'")
+
+    n = len(names)
+    # Regularize zero-variance diagonals minimally so inverse variance stays finite
+    reg_cov = [list(row) for row in cov]
+    for i in range(n):
+        if reg_cov[i][i] <= 1e-18:
+            reg_cov[i][i] = 1e-12
+
+    # Stage 1: Correlation distance -> Euclidean distance-of-distances -> single-linkage tree
+    dist_raw = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                dist_raw[i][j] = math.sqrt(max(0.0, 0.5 * (1.0 - corr[i][j])))
+
+    dist_eucl = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            sq = sum((dist_raw[k][i] - dist_raw[k][j]) ** 2 for k in range(n))
+            d = math.sqrt(sq)
+            dist_eucl[i][j] = d
+            dist_eucl[j][i] = d
+
+    # Represent each cluster node as dict: {"id": cid, "leaves": [...], "left": node|None, "right": node|None, "dist": float}
+    active: Dict[int, Dict[str, Any]] = {
+        i: {"id": i, "leaves": [i], "left": None, "right": None, "dist": 0.0} for i in range(n)
+    }
+    next_cid = n
+    linkage_steps: List[Dict[str, Any]] = []
+
+    while len(active) > 1:
+        cids = sorted(active.keys())
+        best_pair = (cids[0], cids[1])
+        best_dist = float("inf")
+        for a_idx in range(len(cids)):
+            ca = cids[a_idx]
+            la = active[ca]["leaves"]
+            for b_idx in range(a_idx + 1, len(cids)):
+                cb = cids[b_idx]
+                lb = active[cb]["leaves"]
+                # Single linkage: minimum pairwise Euclidean distance across clusters
+                d_min = min(dist_eucl[i][j] for i in la for j in lb)
+                if d_min < best_dist - 1e-15:
+                    best_dist = d_min
+                    best_pair = (ca, cb)
+
+        c1, c2 = best_pair
+        left_node = active.pop(c1)
+        right_node = active.pop(c2)
+        merged = {
+            "id": next_cid,
+            "leaves": left_node["leaves"] + right_node["leaves"],
+            "left": left_node,
+            "right": right_node,
+            "dist": round(best_dist, 6),
+        }
+        linkage_steps.append(
+            {
+                "cluster_id": next_cid,
+                "left_size": len(left_node["leaves"]),
+                "right_size": len(right_node["leaves"]),
+                "distance": round(best_dist, 6),
+            }
+        )
+        active[next_cid] = merged
+        next_cid += 1
+
+    root = next(iter(active.values()))
+
+    # Stage 2: Quasi-diagonal leaf seriation
+    ordered_idx: List[int] = list(root["leaves"])
+    quasi_diag_order = [names[i] for i in ordered_idx]
+
+    # Stage 3: Recursive inverse-variance bisection along exact dendrogram splits
+    def _cluster_var(leaves: List[int]) -> float:
+        inv_diag = [1.0 / reg_cov[i][i] for i in leaves]
+        s_inv = sum(inv_diag)
+        ivp = [v / s_inv for v in inv_diag]
+        cvar = 0.0
+        for a, idx_a in enumerate(leaves):
+            for b, idx_b in enumerate(leaves):
+                cvar += ivp[a] * reg_cov[idx_a][idx_b] * ivp[b]
+        return max(1e-18, cvar)
+
+    w_raw = [1.0] * n
+
+    def _bisect(node: Dict[str, Any]) -> None:
+        left_n = node["left"]
+        right_n = node["right"]
+        if left_n is None or right_n is None:
+            return
+        v_left = _cluster_var(left_n["leaves"])
+        v_right = _cluster_var(right_n["leaves"])
+        alpha = 1.0 - (v_left / (v_left + v_right))
+        for idx in left_n["leaves"]:
+            w_raw[idx] *= alpha
+        for idx in right_n["leaves"]:
+            w_raw[idx] *= 1.0 - alpha
+        _bisect(left_n)
+        _bisect(right_n)
+
+    _bisect(root)
+    tot_w = sum(w_raw)
+    w_hrp = [max(0.0, v / tot_w) for v in w_raw]
+    # Final simplex normalization pass
+    norm_s = sum(w_hrp)
+    w_hrp = [v / norm_s for v in w_hrp]
+
+    # Baseline comparators: Equal-Weight & Inverse-Volatility
+    w_ew = [1.0 / n] * n
+    inv_vols = [1.0 / math.sqrt(reg_cov[i][i]) for i in range(n)]
+    s_iv = sum(inv_vols)
+    w_ivp = [v / s_iv for v in inv_vols]
+
+    def _port_vol(weights_vec: List[float]) -> float:
+        pv = 0.0
+        for i in range(n):
+            for j in range(n):
+                pv += weights_vec[i] * reg_cov[i][j] * weights_vec[j]
+        return math.sqrt(max(0.0, pv))
+
+    vol_hrp = _port_vol(w_hrp)
+    vol_ivp = _port_vol(w_ivp)
+    vol_ew = _port_vol(w_ew)
+    sum_sq_hrp = sum(v * v for v in w_hrp)
+    eff_n_hrp = (1.0 / sum_sq_hrp) if sum_sq_hrp > 1e-18 else float(n)
+    simplex_err = abs(sum(w_hrp) - 1.0)
+
+    weights_map = {names[i]: round(w_hrp[i], 8) for i in range(n)}
+    ivp_map = {names[i]: round(w_ivp[i], 8) for i in range(n)}
+    ew_map = {names[i]: round(w_ew[i], 8) for i in range(n)}
+
+    return {
+        "ok": True,
+        "disclaimer": "Hierarchical Risk Parity (Lopez de Prado 2016) quantitative research allocator ONLY. Zero live trading.",
+        "input_mode": input_mode,
+        "n_assets": n,
+        "n_obs": n_obs,
+        "quasi_diag_order": quasi_diag_order,
+        "weights": weights_map,
+        "inverse_vol_weights": ivp_map,
+        "equal_weights": ew_map,
+        "weight_sum": round(sum(w_hrp), 12),
+        "simplex_error": simplex_err,
+        "all_weights_nonnegative": all(v >= 0.0 for v in w_hrp),
+        "effective_n_hrp": round(eff_n_hrp, 4),
+        "portfolio_period_vol_hrp": round(vol_hrp, 8),
+        "portfolio_period_vol_ivp": round(vol_ivp, 8),
+        "portfolio_period_vol_ew": round(vol_ew, 8),
+        "linkage_steps": linkage_steps,
+        "all_finite": all(math.isfinite(v) for v in w_hrp + [vol_hrp, vol_ivp, vol_ew, eff_n_hrp, simplex_err]),
+    }
+
+
+def compute_kelly_leverage_curve(
+    *,
+    returns: Sequence[float],
+    leverage_grid: Optional[Sequence[float]] = None,
+    periods_per_year: float = 252.0,
+) -> Dict[str, Any]:
+    """Exact Compound Log-Growth g(L) = mean(ln(1 + L * r_t)), Gaussian & Exact Kelly L*, Half/Quarter Kelly, and Ruin Ceiling.
+
+    Guarantees:
+      - Exact g(0) == 0.0
+      - Single-bar ruin ceiling L_ruin = -1 / min(r_t) (when min(r_t) < 0)
+      - Exact numerical concave long-only optimum L* via 64-step bisection on g'(L) = 0
+      - Pure stdlib, zero NaN/Inf
+    """
+    rets = _check_finite_series(returns, "returns", min_len=10)
+    ppy = float(periods_per_year)
+    if not math.isfinite(ppy) or ppy <= 0.0:
+        raise ValueError("periods_per_year must be strictly positive and finite")
+
+    n = len(rets)
+    mu = sum(rets) / n
+    var = sum((r - mu) ** 2 for r in rets) / (n - 1.0)
+    sigma = math.sqrt(max(0.0, var))
+    min_ret = min(rets)
+    max_ret = max(rets)
+
+    l_ruin = (-1.0 / min_ret) if min_ret < 0.0 else None
+    f_gaussian = (mu / var) if var > 1e-18 else 0.0
+
+    def _g(lev: float) -> Optional[float]:
+        if lev == 0.0:
+            return 0.0
+        acc = 0.0
+        for r in rets:
+            gross = 1.0 + lev * r
+            if gross <= 0.0:
+                return None
+            acc += math.log(gross)
+        return acc / n
+
+    def _g_prime(lev: float) -> float:
+        return sum(r / (1.0 + lev * r) for r in rets) / n
+
+    # Exact concave long-only optimum L* on [0, L_upper]
+    l_upper = min(20.0, 0.995 * l_ruin) if l_ruin is not None else 20.0
+    if mu <= 0.0 or l_upper <= 0.0:
+        l_star = 0.0
+    elif _g_prime(l_upper) >= 0.0:
+        l_star = l_upper
+    else:
+        lo, hi = 0.0, l_upper
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if _g_prime(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        l_star = 0.5 * (lo + hi)
+
+    g_star = _g(l_star)
+    g_star_val = 0.0 if g_star is None else g_star
+    half_kelly = 0.5 * l_star
+    quarter_kelly = 0.25 * l_star
+
+    raw_grid = list(leverage_grid) if leverage_grid is not None else [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0]
+    clean_grid = sorted({round(float(x), 6) for x in raw_grid if math.isfinite(float(x)) and float(x) >= 0.0})
+    if 0.0 not in clean_grid:
+        clean_grid.insert(0, 0.0)
+
+    curve: List[Dict[str, Any]] = []
+    valid_pts: List[Tuple[float, float]] = []
+    for lev in clean_grid:
+        gv = _g(lev)
+        if gv is None:
+            curve.append(
+                {
+                    "leverage": lev,
+                    "ruined": True,
+                    "log_growth_per_bar": None,
+                    "annualized_log_growth_pct": None,
+                    "cagr_pct": -100.0,
+                    "max_drawdown_pct": 100.0,
+                }
+            )
+            continue
+
+        # Empirical path max drawdown at leverage L
+        eq = 1.0
+        peak = 1.0
+        max_dd = 0.0
+        for r in rets:
+            eq *= 1.0 + lev * r
+            if eq > peak:
+                peak = eq
+            dd = (peak - eq) / peak if peak > 0.0 else 1.0
+            if dd > max_dd:
+                max_dd = dd
+
+        ann_log = gv * ppy
+        cagr_pct = (math.exp(max(-50.0, min(50.0, ann_log))) - 1.0) * 100.0
+        valid_pts.append((lev, gv))
+        curve.append(
+            {
+                "leverage": lev,
+                "ruined": False,
+                "log_growth_per_bar": round(gv, 10),
+                "annualized_log_growth_pct": round(ann_log * 100.0, 4),
+                "cagr_pct": round(cagr_pct, 4),
+                "max_drawdown_pct": round(max_dd * 100.0, 4),
+            }
+        )
+
+    # Concavity check: slopes between consecutive valid leverage points must be non-increasing
+    concavity_ok = True
+    for i in range(1, len(valid_pts) - 1):
+        l0, g0 = valid_pts[i - 1]
+        l1, g1 = valid_pts[i]
+        l2, g2 = valid_pts[i + 1]
+        if l1 > l0 and l2 > l1:
+            s1 = (g1 - g0) / (l1 - l0)
+            s2 = (g2 - g1) / (l2 - l1)
+            if s2 > s1 + 1e-8:
+                concavity_ok = False
+                break
+
+    g_zero_row = next(row for row in curve if row["leverage"] == 0.0)
+    return {
+        "ok": True,
+        "disclaimer": "Fractional-Kelly & leverage-ruin educational risk math ONLY. Not financial advice.",
+        "n_obs": n,
+        "periods_per_year": ppy,
+        "mean_return_per_bar": round(mu, 8),
+        "std_return_per_bar": round(sigma, 8),
+        "worst_single_bar_return_pct": round(min_ret * 100.0, 4),
+        "best_single_bar_return_pct": round(max_ret * 100.0, 4),
+        "ruin_leverage_ceiling": round(l_ruin, 6) if l_ruin is not None else None,
+        "gaussian_kelly_leverage": round(f_gaussian, 6),
+        "exact_kelly_leverage": round(l_star, 6),
+        "half_kelly_leverage": round(half_kelly, 6),
+        "quarter_kelly_leverage": round(quarter_kelly, 6),
+        "exact_kelly_log_growth_per_bar": round(g_star_val, 10),
+        "exact_kelly_ann_log_growth_pct": round(g_star_val * ppy * 100.0, 4),
+        "g_at_zero": g_zero_row["log_growth_per_bar"],
+        "concavity_verified": concavity_ok,
+        "curve": curve,
+        "all_finite": all(
+            math.isfinite(v)
+            for v in (mu, sigma, min_ret, f_gaussian, l_star, half_kelly, quarter_kelly, g_star_val)
+            if v is not None
+        ),
+    }
+
+
+def compute_pca_absorption_ratio(
+    *,
+    returns_matrix: Optional[Dict[str, Sequence[float]]] = None,
+    correlation_matrix: Optional[Sequence[Sequence[float]]] = None,
+    assets: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Pure-stdlib Jacobi Symmetric Eigensolver for Kritzman (2011) Absorption Ratio & Meucci Effective Bets N_eff.
+
+    Guarantees:
+      - Exact eigenvalue sum identity: |sum(lambda_i) - N| < 1e-9
+      - AR_1 = lambda_1 / sum(lambda), AR_2 = (lambda_1 + lambda_2) / sum(lambda) in [0, 1]
+      - Meucci Effective Independent Bets N_eff = exp(-sum(p_i * ln(p_i))) in [1.0, N]
+      - Pure stdlib, zero NumPy/SciPy dependency, zero NaN/Inf
+    """
+    n_obs: Optional[int] = None
+    if returns_matrix is not None:
+        names, _cov, corr, n_obs = _cov_and_corr_from_returns(returns_matrix)
+        input_mode = "returns_matrix"
+    elif correlation_matrix is not None:
+        corr = _validate_square_matrix(correlation_matrix, "correlation_matrix")
+        n = len(corr)
+        for i in range(n):
+            corr[i][i] = 1.0
+            for j in range(i + 1, n):
+                v = max(-1.0, min(1.0, corr[i][j]))
+                corr[i][j] = v
+                corr[j][i] = v
+        if assets is not None:
+            names = [str(a) for a in assets]
+            if len(names) != n:
+                raise ValueError(f"assets length ({len(names)}) must match correlation_matrix size ({n})")
+        else:
+            names = [f"A{i}" for i in range(n)]
+        input_mode = "correlation_matrix"
+    else:
+        raise ValueError("Provide either 'returns_matrix' ({asset: [r_t]}) or 'correlation_matrix'")
+
+    n = len(names)
+    # Cyclic Jacobi eigensolver on symmetric matrix A = corr
+    a = [list(row) for row in corr]
+    v = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+
+    for _sweep in range(80):
+        max_off = 0.0
+        for p in range(n - 1):
+            for q in range(p + 1, n):
+                apq = a[p][q]
+                if abs(apq) > max_off:
+                    max_off = abs(apq)
+                if abs(apq) < 1e-14:
+                    continue
+                app = a[p][p]
+                aqq = a[q][q]
+                tau = (aqq - app) / (2.0 * apq)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.sqrt(1.0 + tau * tau))
+                else:
+                    t = -1.0 / (-tau + math.sqrt(1.0 + tau * tau))
+                c = 1.0 / math.sqrt(1.0 + t * t)
+                s = t * c
+
+                a[p][p] = app - t * apq
+                a[q][q] = aqq + t * apq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+                for k in range(n):
+                    if k != p and k != q:
+                        akp = a[k][p]
+                        akq = a[k][q]
+                        a[k][p] = c * akp - s * akq
+                        a[p][k] = a[k][p]
+                        a[k][q] = s * akp + c * akq
+                        a[q][k] = a[k][q]
+                for k in range(n):
+                    vkp = v[k][p]
+                    vkq = v[k][q]
+                    v[k][p] = c * vkp - s * vkq
+                    v[k][q] = s * vkp + c * vkq
+        if max_off < 1e-13:
+            break
+
+    pairs = sorted(((max(0.0, a[i][i]), i) for i in range(n)), key=lambda x: x[0], reverse=True)
+    eigvals = [p[0] for p in pairs]
+    eig_sum = sum(eigvals)
+    sum_err = abs(eig_sum - float(n))
+    denom = eig_sum if eig_sum > 1e-18 else float(n)
+    probs = [lam / denom for lam in eigvals]
+
+    ar_1 = probs[0]
+    ar_2 = probs[0] + (probs[1] if n >= 2 else 0.0)
+
+    entropy = 0.0
+    for p_i in probs:
+        if p_i > 1e-15:
+            entropy -= p_i * math.log(p_i)
+    n_eff = max(1.0, min(float(n), math.exp(entropy)))
+
+    # Canonical sign for PC1 loadings (largest absolute element positive)
+    pc1_idx = pairs[0][1]
+    raw_pc1 = [v[k][pc1_idx] for k in range(n)]
+    max_k = max(range(n), key=lambda k: abs(raw_pc1[k]))
+    if raw_pc1[max_k] < 0.0:
+        raw_pc1 = [-x for x in raw_pc1]
+    pc1_loadings = {names[k]: round(raw_pc1[k], 6) for k in range(n)}
+
+    if ar_1 >= 0.75:
+        verdict = "CRITICAL_MONO_FACTOR"
+    elif ar_1 >= 0.55:
+        verdict = "ELEVATED_CONCENTRATION"
+    else:
+        verdict = "DIVERSIFIED_MULTI_FACTOR"
+
+    return {
+        "ok": True,
+        "disclaimer": "PCA Absorption Ratio & Meucci effective bets systemic risk math ONLY. Not financial advice.",
+        "input_mode": input_mode,
+        "n_assets": n,
+        "n_obs": n_obs,
+        "eigenvalues": [round(x, 8) for x in eigvals],
+        "explained_variance_ratios": [round(x, 8) for x in probs],
+        "eigenvalue_sum": round(eig_sum, 10),
+        "eigenvalue_sum_error": sum_err,
+        "ar_1": round(ar_1, 8),
+        "ar_2": round(ar_2, 8),
+        "n_eff": round(n_eff, 6),
+        "diversification_ratio_pct": round((n_eff / float(n)) * 100.0, 2),
+        "pc1_loadings": pc1_loadings,
+        "verdict": verdict,
+        "all_finite": all(math.isfinite(x) for x in eigvals + probs + [ar_1, ar_2, n_eff, sum_err]),
+    }
+
+
+def compute_cash_carry_basis(
+    *,
+    spot_price: float,
+    futures_price: Optional[float] = None,
+    dte_days: Optional[float] = None,
+    contracts: Optional[Sequence[Dict[str, Any]]] = None,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+    slippage_bps: float = 2.0,
+    rf_rate_pct: float = 4.101,
+) -> Dict[str, Any]:
+    """Multi-Tenor Futures Cash-and-Carry Annualized Basis, Fee Drag vs Risk-Free Hurdle & Regime Classifier.
+
+    Computes exact:
+      gross_annualized_apr_pct = ((F - S) / S) * (365 / DTE) * 100
+      two-leg round-trip maker/taker fee drag (open + close across spot & futures + slippage)
+      net_maker_apr_pct >= net_taker_apr_pct (strictly monotone in fee)
+      break-even round-trip fee bps vs risk-free hurdle
+      CONTANGO / BACKWARDATION / FLAT_BASIS classification.
+    """
+    spot = float(spot_price)
+    mk = float(maker_fee_bps)
+    tk = float(taker_fee_bps)
+    slip = float(slippage_bps)
+    rf = float(rf_rate_pct)
+    for lbl, val in (
+        ("spot_price", spot),
+        ("maker_fee_bps", mk),
+        ("taker_fee_bps", tk),
+        ("slippage_bps", slip),
+        ("rf_rate_pct", rf),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{lbl} must be finite")
+    if spot <= 0.0:
+        raise ValueError("spot_price must be strictly positive")
+    if mk < 0.0 or tk < 0.0 or slip < 0.0:
+        raise ValueError("Fee and slippage bps must be >= 0")
+
+    tenor_inputs: List[Dict[str, Any]] = []
+    if contracts is not None and len(contracts) > 0:
+        for idx, c in enumerate(contracts):
+            if not isinstance(c, dict):
+                raise ValueError("Each contract entry must be a dict with futures_price and dte_days")
+            tenor_inputs.append(
+                {
+                    "name": str(c.get("name") or f"T{idx + 1}"),
+                    "futures_price": float(c["futures_price"]),
+                    "dte_days": float(c["dte_days"]),
+                }
+            )
+    elif futures_price is not None and dte_days is not None:
+        tenor_inputs.append(
+            {
+                "name": f"{float(dte_days):.0f}d",
+                "futures_price": float(futures_price),
+                "dte_days": float(dte_days),
+            }
+        )
+    else:
+        raise ValueError("Provide either (futures_price, dte_days) or a non-empty 'contracts' list")
+
+    # 2 legs open + 2 legs close = 4 fee executions + 2 legs slippage
+    maker_rt_bps = 4.0 * mk + 2.0 * slip
+    taker_rt_bps = 4.0 * tk + 2.0 * slip
+
+    analyzed: List[Dict[str, Any]] = []
+    for item in tenor_inputs:
+        fut = item["futures_price"]
+        dte = item["dte_days"]
+        if not math.isfinite(fut) or fut <= 0.0:
+            raise ValueError(f"futures_price for {item['name']} must be finite and > 0")
+        if not math.isfinite(dte) or dte <= 0.0:
+            raise ValueError(f"dte_days for {item['name']} must be finite and > 0")
+
+        basis_usd = fut - spot
+        basis_frac = basis_usd / spot
+        basis_bps = basis_frac * 10000.0
+        ann_factor = 365.0 / dte
+        gross_apr_pct = basis_frac * ann_factor * 100.0
+        maker_drag_apr_pct = (maker_rt_bps / 10000.0) * ann_factor * 100.0
+        taker_drag_apr_pct = (taker_rt_bps / 10000.0) * ann_factor * 100.0
+
+        net_maker_apr_pct = gross_apr_pct - maker_drag_apr_pct
+        net_taker_apr_pct = gross_apr_pct - taker_drag_apr_pct
+        excess_maker_pct = net_maker_apr_pct - rf
+        excess_taker_pct = net_taker_apr_pct - rf
+
+        rf_bps_over_tenor = (rf / 100.0) * (dte / 365.0) * 10000.0
+        breakeven_vs_rf_bps = max(0.0, basis_bps - rf_bps_over_tenor)
+        breakeven_zero_bps = max(0.0, basis_bps)
+
+        if basis_bps > 5.0:
+            regime = "CONTANGO"
+        elif basis_bps < -5.0:
+            regime = "BACKWARDATION"
+        else:
+            regime = "FLAT_BASIS"
+
+        analyzed.append(
+            {
+                "name": item["name"],
+                "futures_price": round(fut, 4),
+                "dte_days": round(dte, 4),
+                "basis_usd": round(basis_usd, 4),
+                "basis_bps": round(basis_bps, 4),
+                "gross_annualized_apr_pct": round(gross_apr_pct, 6),
+                "maker_rt_cost_bps": round(maker_rt_bps, 4),
+                "taker_rt_cost_bps": round(taker_rt_bps, 4),
+                "maker_fee_drag_apr_pct": round(maker_drag_apr_pct, 6),
+                "taker_fee_drag_apr_pct": round(taker_drag_apr_pct, 6),
+                "net_maker_apr_pct": round(net_maker_apr_pct, 6),
+                "net_taker_apr_pct": round(net_taker_apr_pct, 6),
+                "excess_maker_vs_rf_pct": round(excess_maker_pct, 6),
+                "excess_taker_vs_rf_pct": round(excess_taker_pct, 6),
+                "breakeven_fee_bps": round(breakeven_vs_rf_bps, 4),
+                "breakeven_zero_net_bps": round(breakeven_zero_bps, 4),
+                "regime": regime,
+                "viable_maker_over_rf": excess_maker_pct > 0.0,
+                "viable_taker_over_rf": excess_taker_pct > 0.0,
+            }
+        )
+
+    analyzed.sort(key=lambda c: c["dte_days"])
+    primary = max(analyzed, key=lambda c: c["net_maker_apr_pct"])
+    slope_apr = (
+        round(analyzed[-1]["gross_annualized_apr_pct"] - analyzed[0]["gross_annualized_apr_pct"], 6)
+        if len(analyzed) >= 2
+        else 0.0
+    )
+
+    return {
+        "ok": True,
+        "disclaimer": "Futures cash-and-carry basis research analytics ONLY. Zero live trade execution; not financial advice.",
+        "spot_price": round(spot, 4),
+        "rf_rate_pct": round(rf, 4),
+        "contracts_evaluated": len(analyzed),
+        "primary_contract": primary["name"],
+        "basis_bps": primary["basis_bps"],
+        "gross_annualized_apr_pct": primary["gross_annualized_apr_pct"],
+        "net_maker_apr_pct": primary["net_maker_apr_pct"],
+        "net_taker_apr_pct": primary["net_taker_apr_pct"],
+        "excess_maker_vs_rf_pct": primary["excess_maker_vs_rf_pct"],
+        "excess_taker_vs_rf_pct": primary["excess_taker_vs_rf_pct"],
+        "breakeven_fee_bps": primary["breakeven_fee_bps"],
+        "regime": primary["regime"],
+        "term_structure_slope_apr_pct": slope_apr,
+        "contracts": analyzed,
+        "all_finite": all(
+            math.isfinite(c["gross_annualized_apr_pct"])
+            and math.isfinite(c["net_maker_apr_pct"])
+            and math.isfinite(c["net_taker_apr_pct"])
+            for c in analyzed
+        ),
+    }

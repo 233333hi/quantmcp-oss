@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.233333hi/quantmcp-oss",
   "title": "QuantMCP OSS",
-  "description": "Offline read-only quant MCP server: Black-Scholes, carry, Deflated Sharpe & market impact.",
-  "version": "1.1.0",
+  "description": "Offline read-only quant MCP server: Black-Scholes, carry, DSR, impact, Kelly & cash-carry basis.",
+  "version": "1.2.0",
   "websiteUrl": "https://caliperdev.site/playgrounds/quantmcp_live_sandbox.html",
   "repository": {
     "url": "https://github.com/233333hi/quantmcp-oss",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "quantmcp-oss",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "transport": {
         "type": "stdio"
       }
@@ -30,7 +30,9 @@
         "calc_funding_carry_breakeven",
         "verify_causal_signal_shift",
         "compute_deflated_sharpe",
-        "compute_sqrt_market_impact"
+        "compute_sqrt_market_impact",
+        "compute_kelly_leverage_curve",
+        "compute_cash_carry_basis"
       ]
     }
   }
