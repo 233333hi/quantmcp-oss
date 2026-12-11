@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.233333hi/quantmcp-oss",
+  "title": "QuantMCP OSS",
+  "description": "Offline read-only quantitative math MCP server: Black-Scholes Greeks, IV & funding carry.",
+  "version": "1.0.0",
+  "websiteUrl": "https://caliperdev.site/playgrounds/quantmcp_live_sandbox.html",
+  "repository": {
+    "url": "https://github.com/233333hi/quantmcp-oss",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "quantmcp-oss",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "license": "MIT",
+      "homepage": "https://caliperdev.site/",
+      "glamaUrl": "https://glama.ai/mcp/servers/233333hi/quantmcp-oss",
+      "readOnly": true
+    }
+  }
+}
