@@ -8,8 +8,8 @@
 
 Connect **Claude Desktop, Cursor, Antigravity, or Codex** directly to deterministic, sub-millisecond quantitative math over **JSON-RPC 2.0 stdio MCP** — with **zero external runtime dependencies** (100% pure Python stdlib).
 
-- **Try Live in Browser (Zero Install):** [QuantMCP Interactive JSON-RPC Sandbox](https://233333hi.github.io/quantforge-studio/playgrounds/quantmcp_live_sandbox.html)
-- **Full Suite Hub:** [QuantForge Studio](https://233333hi.github.io/quantforge-studio/)
+- **Try Live in Browser (Zero Install):** [QuantMCP Interactive JSON-RPC Sandbox](https://caliperdev.site/playgrounds/quantmcp_live_sandbox.html)
+- **Official Storefront:** [CaliperDev (`caliperdev.site`)](https://caliperdev.site/)
 
 ## Verified Capabilities & Benchmarks
 
@@ -48,8 +48,8 @@ python -m quantmcp_oss.cli config --client claude
 | Live Cached Funding Arb, L2 Slippage, Cointegration Pairs, DeFi Yields & GPU Spot Scanners | - | **Included (5 Live Read-Only Scanners)** |
 | Offline `QMCP` Ed25519 Commercial License + Paper-Industrial HTML Sheet | - | **Included** |
 
-- **Get QuantMCP Pro ($39 Indie · $99 Pro · $249 Desk):** [https://lllooo165.itch.io/quantmcp-pro](https://lllooo165.itch.io/quantmcp-pro)
-- **Explore All QuantForge Studio Products & Sandboxes:** [https://233333hi.github.io/quantforge-studio/](https://233333hi.github.io/quantforge-studio/)
+- **Get QuantMCP Pro ($39 Indie · $99 Pro · $249 Desk):** [https://caliperdev.site/pricing.html](https://caliperdev.site/pricing.html) · [https://lllooo165.itch.io/quantmcp-pro](https://lllooo165.itch.io/quantmcp-pro)
+- **Explore All CaliperDev Products & Sandboxes:** [https://caliperdev.site/](https://caliperdev.site/)
 
 ## License
 
