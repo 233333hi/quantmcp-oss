@@ -1,4 +1,4 @@
-"""Command-line interface for QuantMCP OSS (MIT Core)."""
+"""Command-line interface for QuantMCP OSS v1.1.0 (MIT Core)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ def run_stdio_self_test() -> dict:
         {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "calc_black_scholes_greeks_iv", "arguments": {"spot": 100000.0, "strike": 105000.0, "tte_years": 0.25, "rate": 0.04101, "vol": 0.58}}},
         {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "calc_funding_carry_breakeven", "arguments": {"funding_rate_per_interval": 0.00018, "interval_hours": 8.0, "rf_rate_pct": 4.101}}},
         {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "verify_causal_signal_shift", "arguments": {"n_bars": 240}}},
+        {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "compute_deflated_sharpe", "arguments": {"observed_sharpe": 1.85, "n_obs": 504, "skewness": -0.35, "kurtosis": 4.8, "n_trials": 20}}},
+        {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "compute_sqrt_market_impact", "arguments": {"order_notional_usd": 250000.0, "adv_usd": 25000000.0, "daily_vol_pct": 3.5}}},
     ]
     stdin_text = "\n".join(json.dumps(p, separators=(",", ":")) for p in payloads) + "\n"
     cp = subprocess.run(
@@ -36,8 +38,8 @@ def run_stdio_self_test() -> dict:
     resps = [json.loads(ln) for ln in lines]
     by_id = {r.get("id"): r for r in resps if "id" in r}
     tools_listed = len(by_id.get(3, {}).get("result", {}).get("tools", []))
-    tools_ok = sum(1 for i in (10, 11, 12) if by_id.get(i, {}).get("result", {}).get("structuredContent", {}).get("ok") is True)
-    ok = cp.returncode == 0 and (cp.stderr or "").strip() == "" and tools_listed == 3 and tools_ok == 3
+    tools_ok = sum(1 for i in (10, 11, 12, 13, 14) if by_id.get(i, {}).get("result", {}).get("structuredContent", {}).get("ok") is True)
+    ok = cp.returncode == 0 and (cp.stderr or "").strip() == "" and tools_listed == 5 and tools_ok == 5
     return {
         "ok": ok,
         "returncode": cp.returncode,

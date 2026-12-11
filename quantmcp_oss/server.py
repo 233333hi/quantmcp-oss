@@ -1,9 +1,11 @@
-"""Strictly read-only JSON-RPC 2.0 stdio MCP server for QuantMCP OSS (MIT Core).
+"""Strictly read-only JSON-RPC 2.0 stdio MCP server for QuantMCP OSS v1.1.0 (MIT Core).
 
-Exposes 3 pure-stdlib quantitative research tools with zero live trade execution:
+Exposes 5 pure-stdlib quantitative research tools with zero live trade execution:
   1. `calc_black_scholes_greeks_iv`
   2. `calc_funding_carry_breakeven`
   3. `verify_causal_signal_shift` (dual prefix-truncation + +/-50% future-shock canary)
+  4. `compute_deflated_sharpe` (Bailey & Lopez de Prado DSR / PSR(0) / Mertens sigma_SR / MinTRL)
+  5. `compute_sqrt_market_impact` (Almgren-Chriss square-root market impact & AUM break-even)
 """
 
 from __future__ import annotations
@@ -15,10 +17,15 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .math_core import calc_black_scholes_greeks_iv, calc_funding_carry_breakeven
+from .math_core import (
+    calc_black_scholes_greeks_iv,
+    calc_funding_carry_breakeven,
+    compute_deflated_sharpe,
+    compute_sqrt_market_impact,
+)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "quantmcp-oss", "version": "1.0.0"}
+SERVER_INFO = {"name": "quantmcp-oss", "version": "1.1.0"}
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -69,6 +76,45 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "compute_deflated_sharpe",
+        "description": "Bailey & Lopez de Prado Deflated Sharpe Ratio (DSR), Mertens non-normal sigma_SR, PSR(0), expected max Sharpe across N trials, and Minimum Track Record Length (MinTRL).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "observed_sharpe": {"type": "number", "default": 1.85},
+                "returns": {"type": "array", "items": {"type": "number"}},
+                "n_obs": {"type": "integer", "default": 504, "minimum": 4},
+                "skewness": {"type": "number", "default": -0.35},
+                "kurtosis": {"type": "number", "default": 4.8},
+                "n_trials": {"type": "integer", "default": 20, "minimum": 1},
+                "periods_per_year": {"type": "number", "default": 252.0},
+                "sharpe_is_annualized": {"type": "boolean", "default": True},
+                "sr_variance": {"type": "number"},
+                "sr_benchmark": {"type": "number", "default": 0.0},
+                "confidence_level": {"type": "number", "default": 0.95},
+            },
+        },
+    },
+    {
+        "name": "compute_sqrt_market_impact",
+        "description": "Almgren-Chriss square-root market impact (half_spread + Y * sigma * sqrt(Q / ADV)) with 5-tier capacity curve and exact AUM break-even.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["order_notional_usd", "adv_usd"],
+            "properties": {
+                "order_notional_usd": {"type": "number", "default": 250000.0},
+                "adv_usd": {"type": "number", "default": 25000000.0},
+                "daily_vol_pct": {"type": "number", "default": 3.5},
+                "half_spread_bps": {"type": "number", "default": 2.0},
+                "impact_coeff_y": {"type": "number", "default": 0.7},
+                "fee_bps": {"type": "number", "default": 4.0},
+                "gross_edge_bps": {"type": "number", "default": 35.0},
+                "daily_turnover_x": {"type": "number", "default": 0.5},
+                "max_participation_pct": {"type": "number", "default": 10.0},
+            },
+        },
+    },
 ]
 
 
@@ -113,12 +159,12 @@ def verify_causal_signal_shift(n_bars: int = 240, fast_span: int = 12, slow_span
         "slow_span": ss,
         "zero_lookahead_passed": max_diff == 0.0,
         "max_abs_signal_diff": max_diff,
-        "upgrade_note": "Upgrade to QuantMCP Pro for 18 AlphaPulse strategies, 500x Monte Carlo & 5 live market scanners.",
+        "upgrade_note": "Upgrade to QuantMCP Pro v1.1.0 for 14 tools including Lo-MacKinlay VR(q), Tail Co-Exceedance, 18 AlphaPulse strategies & 5 live market scanners.",
     }
 
 
 class QuantMCPOSSServer:
-    """Strictly read-only MIT Core JSON-RPC 2.0 MCP server."""
+    """Strictly read-only MIT Core JSON-RPC 2.0 MCP server (5 pure-stdlib quant tools)."""
 
     def __init__(self) -> None:
         self._cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -160,6 +206,34 @@ class QuantMCPOSSServer:
                 slow_span=int(args.get("slow_span", 36)),
                 seed=int(args.get("seed", 42)),
             )
+        elif name == "compute_deflated_sharpe":
+            res = compute_deflated_sharpe(
+                observed_sharpe=float(args["observed_sharpe"]) if args.get("observed_sharpe") is not None else None,
+                returns=args.get("returns"),
+                n_obs=int(args["n_obs"]) if args.get("n_obs") is not None else None,
+                skewness=float(args.get("skewness", 0.0)),
+                kurtosis=float(args.get("kurtosis", 3.0)),
+                n_trials=int(args.get("n_trials", 10)),
+                periods_per_year=float(args.get("periods_per_year", 252.0)),
+                sharpe_is_annualized=bool(args.get("sharpe_is_annualized", True)),
+                sr_variance=float(args["sr_variance"]) if args.get("sr_variance") is not None else None,
+                sr_benchmark=float(args.get("sr_benchmark", 0.0)),
+                confidence_level=float(args.get("confidence_level", 0.95)),
+            )
+        elif name == "compute_sqrt_market_impact":
+            if "order_notional_usd" not in args or "adv_usd" not in args:
+                raise ValueError("Missing required parameters: order_notional_usd, adv_usd")
+            res = compute_sqrt_market_impact(
+                order_notional_usd=float(args["order_notional_usd"]),
+                adv_usd=float(args["adv_usd"]),
+                daily_vol_pct=float(args.get("daily_vol_pct", 3.5)),
+                half_spread_bps=float(args.get("half_spread_bps", 2.0)),
+                impact_coeff_y=float(args.get("impact_coeff_y", 0.7)),
+                fee_bps=float(args.get("fee_bps", 4.0)),
+                gross_edge_bps=float(args.get("gross_edge_bps", 25.0)),
+                daily_turnover_x=float(args.get("daily_turnover_x", 0.5)),
+                max_participation_pct=float(args.get("max_participation_pct", 10.0)),
+            )
         else:
             raise KeyError(f"Unknown tool: {name}")
 
@@ -184,7 +258,7 @@ class QuantMCPOSSServer:
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": SERVER_INFO,
-                    "instructions": "QuantMCP OSS (MIT): strictly read-only quantitative research server. Zero live execution.",
+                    "instructions": "QuantMCP OSS v1.1.0 (MIT): strictly read-only quantitative research server (5 tools). Zero live execution.",
                 },
             }
         if method == "ping":
@@ -244,6 +318,8 @@ def run_warm_benchmark() -> Dict[str, Any]:
         ("calc_black_scholes_greeks_iv", {"spot": 100000.0, "strike": 105000.0, "tte_years": 0.25, "rate": 0.04101, "vol": 0.58}),
         ("calc_funding_carry_breakeven", {"funding_rate_per_interval": 0.00018, "interval_hours": 8.0, "rf_rate_pct": 4.101}),
         ("verify_causal_signal_shift", {"n_bars": 240}),
+        ("compute_deflated_sharpe", {"observed_sharpe": 1.85, "n_obs": 504, "skewness": -0.35, "kurtosis": 4.8, "n_trials": 20}),
+        ("compute_sqrt_market_impact", {"order_notional_usd": 250000.0, "adv_usd": 25000000.0, "daily_vol_pct": 3.5}),
     ]
     rows = []
     for name, args in samples:
