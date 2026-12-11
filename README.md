@@ -1,5 +1,7 @@
 # QuantMCP OSS — Offline Zero-Lookahead Quantitative Research MCP Server
 
+[![QuantMCP Glama MCP Server](https://glama.ai/mcp/servers/233333hi/quantmcp-oss/badge)](https://glama.ai/mcp/servers/233333hi/quantmcp-oss)
+
 ![QuantMCP Banner](docs/assets/quantmcp-github-og-1280x640.png)
 
 ![QuantMCP Live Demo](docs/assets/quantmcp_demo.gif)
